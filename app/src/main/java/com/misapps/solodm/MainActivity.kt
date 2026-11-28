@@ -7,22 +7,22 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
 import android.os.SystemClock
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 
 class MainActivity : Activity() {
 
-    private lateinit var web: WebView
-    private lateinit var btnDm: Button
-    private lateinit var btnStories: Button
+    private lateinit var web: WebView       // pantalla principal: mensajes, reels recibidos, historias abiertas
+    private lateinit var storyWeb: WebView  // franja de arriba: solo la barra de historias
+    private lateinit var strip: FrameLayout
 
-    private var storiesMode = false   // false = Mensajes, true = Historias
-    private var clearNext = false     // limpiar el historial al cambiar de pestaña
+    private var stripShown = false
     private var reelCode: String? = null
     private var lastRedirect = 0L
     private var redirectCount = 0
@@ -31,7 +31,13 @@ class MainActivity : Activity() {
         const val INBOX = "https://www.instagram.com/direct/inbox/"
         const val HOME = "https://www.instagram.com/"
 
-        // Rutas permitidas (con sesión iniciada). Todo lo demás te devuelve a la pestaña actual.
+        // Ajustes de la franja de historias (en dp). Si se corta o sobra algo, cambia estos números:
+        const val STRIP_HEIGHT_DP = 116   // alto visible de la franja
+        const val STRIP_OFFSET_DP = 76    // cuánto se sube la página para esconder el logo de Instagram
+        const val STRIP_PAGE_DP = 420     // alto total de la página dentro de la franja
+
+        // Rutas permitidas en la pantalla principal (con sesión iniciada).
+        // El inicio "/" y /explore, /reels quedan bloqueados y te devuelven a los mensajes.
         val ALLOWED = listOf(
             "/direct", "/accounts", "/challenge", "/reel/", "/p/", "/stories/",
             "/web", "/api", "/ajax", "/graphql", "/static",
@@ -41,8 +47,8 @@ class MainActivity : Activity() {
         // Detecta el código de un Reel o post: /reel/CODIGO/ o /p/CODIGO/
         val MEDIA = Regex("^/(?:reel|p)/([^/?#]+)")
 
-        // Se ejecuta dentro de la página de Instagram
-        const val JS = """
+        // Para la pantalla principal
+        const val MAIN_JS = """
             (function(){
               function css(id, on, text){
                 var el = document.getElementById(id);
@@ -53,12 +59,8 @@ class MainActivity : Activity() {
               }
               function apply(){
                 var p = location.pathname;
-                // 1) Oculta los botones de Inicio / Explorar / Reels
                 css('solodm-nav', true, 'a[href="/"], a[href^="/explore"], a[href^="/reels"] { display: none !important; }');
-                // 2) En un Reel: bloquea el deslizar para que no puedas pasar al siguiente
                 css('solodm-lock', /^\/reel\//.test(p), 'html, body, body * { touch-action: none !important; overscroll-behavior: none !important; }');
-                // 3) En Historias: esconde las publicaciones y deja solo las historias
-                css('solodm-feed', !!window.__solodmStories && p === '/', 'article { display: none !important; }');
               }
               if (!window.__solodmHooked) {
                 window.__solodmHooked = true;
@@ -72,13 +74,21 @@ class MainActivity : Activity() {
             })();
         """
 
+        // Para la franja de historias: esconde las publicaciones y permite solo deslizar de lado
+        const val STRIP_JS = """
+            (function(){
+              if (document.getElementById('solodm-strip')) return;
+              var el = document.createElement('style'); el.id = 'solodm-strip';
+              el.textContent = 'article { display: none !important; } ' +
+                'body * { touch-action: pan-x !important; } ' +
+                'html, body { overflow-y: hidden !important; }';
+              document.documentElement.appendChild(el);
+            })();
+        """
+
         const val UA = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
     }
-
-    private fun script(): String = "window.__solodmStories=" + storiesMode + ";" + JS
-
-    private fun baseUrl() = if (storiesMode) HOME else INBOX
 
     private fun isInstagram(host: String) = host == "instagram.com" || host.endsWith(".instagram.com")
 
@@ -88,39 +98,27 @@ class MainActivity : Activity() {
 
     private fun isAllowed(path: String): Boolean {
         if (!loggedIn()) return true
-        if (path == "/" && storiesMode) return true
         return ALLOWED.any { path.startsWith(it) }
     }
 
-    private fun goBase(view: WebView) {
+    private fun goInbox(view: WebView) {
         // Freno por si Instagram te manda a una página bloqueada una y otra vez
         val now = SystemClock.elapsedRealtime()
         redirectCount = if (now - lastRedirect < 3000) redirectCount + 1 else 0
         lastRedirect = now
-        if (redirectCount < 4) view.post { view.loadUrl(baseUrl()) }
+        if (redirectCount < 4) view.post { view.loadUrl(INBOX) }
     }
 
-    private fun switchTo(stories: Boolean) {
-        storiesMode = stories
-        reelCode = null
-        clearNext = true
-        updateButtons()
-        web.loadUrl(baseUrl())
-    }
-
-    private fun updateButtons() {
-        btnDm.alpha = if (storiesMode) 0.45f else 1f
-        btnStories.alpha = if (storiesMode) 1f else 0.45f
-    }
-
-    private fun tab(label: String, action: () -> Unit): Button =
-        Button(this).apply {
-            text = label
-            setOnClickListener { action() }
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+    // La franja de historias solo se ve en la bandeja de mensajes
+    private fun updateStrip(show: Boolean) {
+        if (show && !stripShown) storyWeb.loadUrl(HOME)
+        if (show != stripShown) {
+            strip.visibility = if (show) View.VISIBLE else View.GONE
+            stripShown = show
         }
+    }
 
-    private inner class Client : WebViewClient() {
+    private inner class MainClient : WebViewClient() {
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
             val uri = request.url
             val host = uri.host ?: return true // esquemas raros (intent://, instagram://) se ignoran
@@ -131,7 +129,7 @@ class MainActivity : Activity() {
                 return true
             }
             if (internal && !isAllowed(uri.path ?: "/")) {
-                goBase(view)
+                goInbox(view)
                 return true
             }
             return false
@@ -144,7 +142,9 @@ class MainActivity : Activity() {
             if (!isInstagram(host)) return
             val path = uri.path ?: "/"
 
-            if (!isAllowed(path)) { goBase(view); return }
+            if (!isAllowed(path)) { goInbox(view); return }
+
+            updateStrip(loggedIn() && path.startsWith("/direct/inbox"))
 
             // Anti doom-scroll: solo puedes ver el Reel que abriste. Si cambia a otro, te saca.
             val code = MEDIA.find(path)?.groupValues?.get(1)
@@ -154,56 +154,91 @@ class MainActivity : Activity() {
                 reelCode = code
             } else if (code != reelCode) {
                 reelCode = null
-                goBase(view)
+                goInbox(view)
                 return
             }
-            view.evaluateJavascript(script(), null)
+            view.evaluateJavascript(MAIN_JS, null)
         }
 
         override fun onPageFinished(view: WebView, url: String?) {
             CookieManager.getInstance().flush()
-            if (clearNext) { view.clearHistory(); clearNext = false }
-            view.evaluateJavascript(script(), null)
+            view.evaluateJavascript(MAIN_JS, null)
+        }
+    }
+
+    private inner class StripClient : WebViewClient() {
+        override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+            val uri = request.url
+            val host = uri.host ?: return true
+            if (!isInstagram(host)) return true
+            val path = uri.path ?: "/"
+            if (path.startsWith("/stories/")) {
+                web.loadUrl(uri.toString()) // la historia se abre en la pantalla grande
+                return true
+            }
+            return path != "/" // en la franja solo se permite el inicio
+        }
+
+        override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
+            val uri = Uri.parse(url ?: return)
+            val host = uri.host ?: return
+            if (!isInstagram(host)) return
+            val path = uri.path ?: "/"
+            if (path.startsWith("/stories/")) {
+                web.loadUrl(uri.toString())
+                view.post { view.loadUrl(HOME) }
+            } else if (path != "/") {
+                view.post { view.loadUrl(HOME) }
+            }
+        }
+
+        override fun onPageFinished(view: WebView, url: String?) {
+            view.evaluateJavascript(STRIP_JS, null)
         }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
+    private fun setup(w: WebView, autoplay: Boolean) {
+        w.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            mediaPlaybackRequiresUserGesture = !autoplay
+            userAgentString = UA
+        }
+        CookieManager.getInstance().setAcceptThirdPartyCookies(w, true)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        web = WebView(this)
-        btnDm = tab("Mensajes") { switchTo(false) }
-        btnStories = tab("Historias") { switchTo(true) }
+        val d = resources.displayMetrics.density
+        fun dp(v: Int) = (v * d).toInt()
 
-        val bar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+        web = WebView(this)
+        storyWeb = WebView(this)
+
+        strip = FrameLayout(this).apply {
             setBackgroundColor(Color.WHITE)
-            addView(btnDm)
-            addView(btnStories)
+            visibility = View.GONE
+            addView(
+                storyWeb,
+                FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(STRIP_PAGE_DP)).apply {
+                    topMargin = -dp(STRIP_OFFSET_DP)
+                }
+            )
         }
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            addView(strip, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(STRIP_HEIGHT_DP)))
             addView(web, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-            addView(
-                bar,
-                LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                )
-            )
         }
         setContentView(root)
-        updateButtons()
 
         WebView.setWebContentsDebuggingEnabled(true) // para inspeccionar desde chrome://inspect; quitar al final
-        web.settings.apply {
-            javaScriptEnabled = true
-            domStorageEnabled = true
-            mediaPlaybackRequiresUserGesture = false
-            userAgentString = UA
-        }
-        CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
-        web.webViewClient = Client()
+        setup(web, true)
+        setup(storyWeb, false)
+        web.webViewClient = MainClient()
+        storyWeb.webViewClient = StripClient()
         web.loadUrl(INBOX)
     }
 
