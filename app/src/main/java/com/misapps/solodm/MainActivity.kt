@@ -74,15 +74,38 @@ class MainActivity : Activity() {
             })();
         """
 
-        // Para la franja de historias: esconde las publicaciones y permite solo deslizar de lado
+        // Para la franja de historias: esconde las publicaciones, las ventanas emergentes
+        // de Instagram y permite solo deslizar de lado
         const val STRIP_JS = """
             (function(){
-              if (document.getElementById('solodm-strip')) return;
+              if (window.__solodmStrip) return;
+              window.__solodmStrip = true;
               var el = document.createElement('style'); el.id = 'solodm-strip';
               el.textContent = 'article { display: none !important; } ' +
+                '[role="dialog"] { display: none !important; } ' +
                 'body * { touch-action: pan-x !important; } ' +
                 'html, body { overflow-y: hidden !important; }';
               document.documentElement.appendChild(el);
+
+              // Esconde cualquier capa fija que tape casi toda la franja (ventanas y fondos oscuros)
+              function sweep(){
+                var list = document.querySelectorAll('div');
+                for (var i = 0; i < list.length; i++) {
+                  var n = list[i];
+                  if (n.style.display === 'none') continue;
+                  if (getComputedStyle(n).position !== 'fixed') continue;
+                  var r = n.getBoundingClientRect();
+                  if (r.width >= window.innerWidth * 0.8 && r.height >= window.innerHeight * 0.4) {
+                    n.style.setProperty('display', 'none', 'important');
+                  }
+                }
+              }
+              var t = null;
+              new MutationObserver(function(){
+                if (t) return;
+                t = setTimeout(function(){ t = null; sweep(); }, 250);
+              }).observe(document.documentElement, { childList: true, subtree: true });
+              sweep();
             })();
         """
 
