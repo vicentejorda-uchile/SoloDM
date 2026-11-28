@@ -25,7 +25,7 @@ class MainActivity : Activity() {
         // "/reel/" (singular) = un Reel puntual abierto desde un chat; "/reels/" queda bloqueado.
         val ALLOWED = listOf(
             "/direct", "/accounts", "/challenge", "/reel/", "/p/",
-            "/web", "/api", "/ajax", "/graphql", "/static"
+            "/web", "/api", "/ajax", "/graphql", "/static", "/auth_platform", "/privacy", "/consent"
         )
 
         // Oculta los accesos a Inicio / Explorar / Reels. La proteccion real es el bloqueo
@@ -44,7 +44,10 @@ class MainActivity : Activity() {
             "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
     }
 
-    private fun isAllowed(path: String) = ALLOWED.any { path.startsWith(it) }
+    private fun loggedIn(): Boolean =
+    CookieManager.getInstance().getCookie("https://www.instagram.com")?.contains("sessionid=") == true
+
+    private fun isAllowed(path: String) = !loggedIn() || ALLOWED.any { path.startsWith(it) }
 
     private fun isInstagram(host: String) = host == "instagram.com" || host.endsWith(".instagram.com")
 
