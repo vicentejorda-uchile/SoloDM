@@ -346,50 +346,51 @@ class MainActivity : Activity() {
     }
 
     // ---------- Clientes web ----------
+
     private inner class MainChrome : WebChromeClient() {
-    override fun onShowFileChooser(
-        webView: WebView, cb: ValueCallback<Array<Uri>>, params: FileChooserParams
-    ): Boolean {
-        fileCb?.onReceiveValue(null)
-        fileCb = cb
-        return try {
-            startActivityForResult(params.createIntent(), 1001)
-            true
-        } catch (e: Exception) {
-            fileCb = null
-            cb.onReceiveValue(null)
-            false
+        override fun onShowFileChooser(
+            webView: WebView, cb: ValueCallback<Array<Uri>>, params: FileChooserParams
+        ): Boolean {
+            fileCb?.onReceiveValue(null)
+            fileCb = cb
+            return try {
+                startActivityForResult(params.createIntent(), 1001)
+                true
+            } catch (e: Exception) {
+                fileCb = null
+                cb.onReceiveValue(null)
+                false
+            }
         }
     }
-}
 
-@Deprecated("Deprecated in Java")
-override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-    if (requestCode == 1001) {
-        fileCb?.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(resultCode, data))
-        fileCb = null
-    } else super.onActivityResult(requestCode, resultCode, data)
-}
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == 1001) {
+            fileCb?.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(resultCode, data))
+            fileCb = null
+        } else super.onActivityResult(requestCode, resultCode, data)
+    }
 
-// GIF/sticker del teclado: se inyecta como archivo en el input de la página
-private fun injectContent(uri: Uri) {
-    Thread {
-        try {
-            val mime = contentResolver.getType(uri) ?: "image/gif"
-            val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@Thread
-            if (bytes.size > 3_000_000) return@Thread
-            val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
-            val js = "(function(){var s=atob('" + b64 + "'),a=new Uint8Array(s.length);" +
-                "for(var i=0;i<s.length;i++)a[i]=s.charCodeAt(i);" +
-                "var f=new File([a],'sticker." + mime.substringAfter('/') + "',{type:'" + mime + "'});" +
-                "var dt=new DataTransfer();dt.items.add(f);" +
-                "var inp=document.querySelector('input[type=file]');" +
-                "if(inp){inp.files=dt.files;inp.dispatchEvent(new Event('change',{bubbles:true}));}})();"
-            runOnUiThread { web.evaluateJavascript(js, null) }
-        } catch (_: Exception) {
-        }
-    }.start()
-}
+    // GIF/sticker del teclado: se inyecta como archivo en el input de la página
+    private fun injectContent(uri: Uri) {
+        Thread {
+            try {
+                val mime = contentResolver.getType(uri) ?: "image/gif"
+                val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@Thread
+                if (bytes.size > 3_000_000) return@Thread
+                val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                val js = "(function(){var s=atob('" + b64 + "'),a=new Uint8Array(s.length);" +
+                    "for(var i=0;i<s.length;i++)a[i]=s.charCodeAt(i);" +
+                    "var f=new File([a],'sticker." + mime.substringAfter('/') + "',{type:'" + mime + "'});" +
+                    "var dt=new DataTransfer();dt.items.add(f);" +
+                    "var inp=document.querySelector('input[type=file]');" +
+                    "if(inp){inp.files=dt.files;inp.dispatchEvent(new Event('change',{bubbles:true}));}})();"
+                runOnUiThread { web.evaluateJavascript(js, null) }
+            } catch (_: Exception) {
+            }
+        }.start()
+    }
 
     private inner class MainClient : WebViewClient() {
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
@@ -444,14 +445,15 @@ private fun injectContent(uri: Uri) {
             val host = request.url.host ?: return true
             if (!isInstagram(host)) return true
             return (request.url.path ?: "/") != "/" // en la página oculta solo se permite el inicio
+        }
+
         override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
             val p = request.url.path ?: ""
             if (p.endsWith(".mp4") || p.endsWith(".m4s") || p.endsWith(".webm") ||
                 p.endsWith(".mpd") || p.endsWith(".m4a") || p.endsWith(".mp3")) {
                 return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
             }
-    return null
-}
+            return null
         }
 
         override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
