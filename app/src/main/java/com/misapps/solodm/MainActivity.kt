@@ -1,5 +1,18 @@
 package com.misapps.solodm
 
+import android.content.Context
+import android.os.Build
+import android.util.Base64
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceResponse
+import androidx.core.view.inputmethod.EditorInfoCompat
+import androidx.core.view.inputmethod.InputConnectionCompat
+import org.json.JSONArray
+import java.io.ByteArrayInputStream
+import java.io.File
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
@@ -43,6 +56,12 @@ class MainActivity : Activity() {
     private var reelCode: String? = null
     private var lastRedirect = 0L
     private var redirectCount = 0
+    private val prefs by lazy { getSharedPreferences("solodm", MODE_PRIVATE) }
+    private val myUser: String? get() = prefs.getString("me", null)
+    private var cachedCount = 0
+    private val startedAt = SystemClock.elapsedRealtime()
+    private var lastStoryLoad = 0L
+    private var fileCb: ValueCallback<Array<Uri>>? = null
 
     companion object {
         const val INBOX = "https://www.instagram.com/direct/inbox/"
@@ -87,6 +106,13 @@ class MainActivity : Activity() {
                 window.addEventListener('popstate', apply);
               }
               apply();
+              if (!window.__solodmMe && window.SoloDM) {
+                window.__solodmMe = true;
+                fetch('/api/v1/accounts/current_user/?edit=true', {credentials: 'include', headers: {'X-IG-App-ID': '936619743392459'}})
+                  .then(function(r){ return r.json(); })
+                  .then(function(j){ if (j && j.user && j.user.username) window.SoloDM.me(j.user.username); })
+                  .catch(function(){});
+              }
             })();
         """
 
@@ -177,12 +203,21 @@ class MainActivity : Activity() {
     // Mientras no hayas iniciado sesión no se bloquea nada (así funcionan los pasos de verificación)
     private fun loggedIn(): Boolean =
         CookieManager.getInstance().getCookie("https://www.instagram.com")?.contains("sessionid=") == true
-
+    
+    private fun isOwnProfile(path: String): Boolean {
+        val u = myUser ?: return false
+        return path.equals("/$u", true) || path.startsWith("/$u/", true)
+    }
+    
     private fun isAllowed(path: String): Boolean {
         if (!loggedIn()) return true
-        return ALLOWED.any { path.startsWith(it) }
+        return isOwnProfile(path) || ALLOWED.any { path.startsWith(it) }
     }
-
+    
+    private fun openProfile() {
+        val u = myUser
+        web.loadUrl(if (u != null) "https://www.instagram.com/$u/" else "https://www.instagram.com/accounts/edit/")
+    }
     private fun goInbox(view: WebView) {
         // Freno por si Instagram te manda a una página bloqueada una y otra vez
         val now = SystemClock.elapsedRealtime()
@@ -193,7 +228,11 @@ class MainActivity : Activity() {
 
     // La franja de historias solo se ve en la bandeja de mensajes
     private fun updateStrip(show: Boolean) {
-        if (show && !stripShown) storyWeb.loadUrl(HOME)
+        val now = SystemClock.elapsedRealtime()
+        if (show && !stripShown && now - lastStoryLoad > 300_000) {
+            lastStoryLoad = now
+            storyWeb.postDelayed({ storyWeb.loadUrl(HOME) }, 1500) // deja que la bandeja cargue primero
+        }
         if (show != stripShown) {
             strip.visibility = if (show) View.VISIBLE else View.GONE
             stripShown = show
@@ -203,6 +242,10 @@ class MainActivity : Activity() {
     // ---------- Franja de historias dibujada por la app ----------
 
     inner class Bridge {
+        @JavascriptInterface
+        fun me(u: String) {
+            if (NAME_OK.matches(u)) prefs.edit().putString("me", u).apply()
+        }
         @JavascriptInterface
         fun stories(json: String) {
             runOnUiThread { showStories(json) }
@@ -220,10 +263,14 @@ class MainActivity : Activity() {
                 }
                 return
             }
+            // con caché mostrado, ignora lecturas parciales mientras el escaneo avanza
+            if (arr.length() < cachedCount && SystemClock.elapsedRealtime() - startedAt < 15000) return
+            
             val names = StringBuilder()
             for (i in 0 until arr.length()) names.append(arr.getJSONObject(i).optString("n")).append(',')
             if (names.toString() == shownNames) return
             shownNames = names.toString()
+            prefs.edit().putString("stories", arr.toString()).apply()
 
             storyMsg.visibility = View.GONE
             storyRow.removeAllViews()
@@ -276,23 +323,73 @@ class MainActivity : Activity() {
             addView(label, LinearLayout.LayoutParams(dp(68), ViewGroup.LayoutParams.WRAP_CONTENT))
             setOnClickListener { web.loadUrl("https://www.instagram.com/stories/" + name + "/") }
         }
-        loadImage(src, img)
+        loadImage(name, src, img)
         return col
     }
 
-    private fun loadImage(src: String, view: ImageView) {
-        val cached = bitmaps[src]
-        if (cached != null) { view.setImageBitmap(cached); return }
+    private fun loadImage(name: String, src: String, view: ImageView) {
+        bitmaps[name]?.let { view.setImageBitmap(it); return }
+        val f = File(File(filesDir, "stories").apply { mkdirs() }, "$name.jpg")
+        if (f.exists()) {
+            BitmapFactory.decodeFile(f.path)?.let { bitmaps[name] = it; view.setImageBitmap(it) }
+            if (System.currentTimeMillis() - f.lastModified() < 6 * 3600_000L) return
+        }
         Thread {
             try {
-                val bmp = BitmapFactory.decodeStream(URL(src).openStream())
-                if (bmp != null) runOnUiThread { bitmaps[src] = bmp; view.setImageBitmap(bmp) }
+                val bytes = URL(src).openStream().use { it.readBytes() }
+                f.writeBytes(bytes)
+                val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                if (bmp != null) runOnUiThread { bitmaps[name] = bmp; view.setImageBitmap(bmp) }
             } catch (_: Exception) {
             }
         }.start()
     }
 
     // ---------- Clientes web ----------
+    private inner class MainChrome : WebChromeClient() {
+    override fun onShowFileChooser(
+        webView: WebView, cb: ValueCallback<Array<Uri>>, params: FileChooserParams
+    ): Boolean {
+        fileCb?.onReceiveValue(null)
+        fileCb = cb
+        return try {
+            startActivityForResult(params.createIntent(), 1001)
+            true
+        } catch (e: Exception) {
+            fileCb = null
+            cb.onReceiveValue(null)
+            false
+        }
+    }
+}
+
+@Deprecated("Deprecated in Java")
+override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+    if (requestCode == 1001) {
+        fileCb?.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(resultCode, data))
+        fileCb = null
+    } else super.onActivityResult(requestCode, resultCode, data)
+}
+
+// GIF/sticker del teclado: se inyecta como archivo en el input de la página
+private fun injectContent(uri: Uri) {
+    Thread {
+        try {
+            val mime = contentResolver.getType(uri) ?: "image/gif"
+            val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@Thread
+            if (bytes.size > 3_000_000) return@Thread
+            val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+            val js = "(function(){var s=atob('" + b64 + "'),a=new Uint8Array(s.length);" +
+                "for(var i=0;i<s.length;i++)a[i]=s.charCodeAt(i);" +
+                "var f=new File([a],'sticker." + mime.substringAfter('/') + "',{type:'" + mime + "'});" +
+                "var dt=new DataTransfer();dt.items.add(f);" +
+                "var inp=document.querySelector('input[type=file]');" +
+                "if(inp){inp.files=dt.files;inp.dispatchEvent(new Event('change',{bubbles:true}));}})();"
+            runOnUiThread { web.evaluateJavascript(js, null) }
+        } catch (_: Exception) {
+        }
+    }.start()
+}
 
     private inner class MainClient : WebViewClient() {
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
@@ -347,6 +444,14 @@ class MainActivity : Activity() {
             val host = request.url.host ?: return true
             if (!isInstagram(host)) return true
             return (request.url.path ?: "/") != "/" // en la página oculta solo se permite el inicio
+        override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+            val p = request.url.path ?: ""
+            if (p.endsWith(".mp4") || p.endsWith(".m4s") || p.endsWith(".webm") ||
+                p.endsWith(".mpd") || p.endsWith(".m4a") || p.endsWith(".mp3")) {
+                return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+            }
+    return null
+}
         }
 
         override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
@@ -378,7 +483,7 @@ class MainActivity : Activity() {
         val d = resources.displayMetrics.density
         fun dp(v: Int) = (v * d).toInt()
 
-        web = WebView(this)
+        web = ChatWebView(this) { injectContent(it) }
         storyWeb = WebView(this)
 
         storyRow = LinearLayout(this).apply {
@@ -401,8 +506,21 @@ class MainActivity : Activity() {
         }
         val cover = FrameLayout(this).apply {
             setBackgroundColor(Color.WHITE)
-            addView(scroll, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            addView(scroll, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT).apply { rightMargin = dp(64) })
             addView(storyMsg, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            addView(
+                TextView(context).apply {
+                    text = "Perfil"
+                    textSize = 12f
+                    gravity = Gravity.CENTER
+                    setTextColor(Color.DKGRAY)
+                    setPadding(dp(10), dp(6), dp(10), dp(6))
+                    background = GradientDrawable().apply { cornerRadius = dp(16).toFloat(); setColor(0xFFEFEFEF.toInt()) }
+                    setOnClickListener { openProfile() }
+                },
+                FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.END or Gravity.CENTER_VERTICAL)
+                    .apply { rightMargin = dp(8) }
+            )
         }
 
         strip = FrameLayout(this).apply {
@@ -418,11 +536,18 @@ class MainActivity : Activity() {
             addView(web, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         }
         setContentView(root)
+        prefs.getString("stories", null)?.let {
+            showStories("{\"items\":" + it + "}")
+            cachedCount = JSONArray(it).length()
+        }
 
         WebView.setWebContentsDebuggingEnabled(true) // para inspeccionar desde chrome://inspect; quitar al final
         setup(web)
         setup(storyWeb)
         storyWeb.addJavascriptInterface(Bridge(), "SoloDM")
+        web.addJavascriptInterface(Bridge(), "SoloDM")
+        web.webChromeClient = MainChrome()
+        storyWeb.settings.mediaPlaybackRequiresUserGesture = true
         web.webViewClient = MainClient()
         storyWeb.webViewClient = StripClient()
         web.loadUrl(INBOX)
@@ -436,5 +561,20 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         if (web.canGoBack()) web.goBack() else super.onBackPressed()
+    }
+}
+
+class ChatWebView(ctx: Context, private val onContent: (Uri) -> Unit) : WebView(ctx) {
+    override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
+        val ic = super.onCreateInputConnection(outAttrs) ?: return null
+        EditorInfoCompat.setContentMimeTypes(outAttrs, arrayOf("image/gif", "image/png", "image/jpeg", "image/webp"))
+        return InputConnectionCompat.createWrapper(ic, outAttrs) { info, flags, _ ->
+            if (Build.VERSION.SDK_INT >= 25 &&
+                (flags and InputConnectionCompat.INPUT_CONTENT_GRANT_READ_URI_PERMISSION) != 0) {
+                try { info.requestPermission() } catch (_: Exception) { return@createWrapper false }
+            }
+            onContent(info.contentUri)
+            true
+        }
     }
 }
